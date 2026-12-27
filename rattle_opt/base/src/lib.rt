@@ -1,0 +1,102 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! Scalar reference model of MNN's `MNNExp` fast exponential kernel (`CommonOptFunction.cpp`).
+//!
+//! Uses round-to-nearest-even exponent reduction via the IEEE-754 magic-number trick
+//! `(x * inv_ln2 + 1.5 * 2^23) - 1.5 * 2^23` (exact for `|x * inv_ln2| <= 126 < 2^22`), matching
+//! `_SSE_MNNExpC8` / `_AVX_MNNExpC8` (`_mm*_cvtps_epi32`) and the fixed scalar tail.
+//! Reuses `@rattle_dsp_proofs//dsp_core` (`add32`, `sub32`, `mul32`).
+
+use dsp_core::{add32, mul32, sub32};
+
+ghost { from RattleIeee.Float use canonicalize };
+
+pub const MNN_LN2: f32 = 0.69314718_f32;        // 0x3f317218 = (float)logf(2.0f)
+pub const MNN_INV_LN2: f32 = 1.44269504_f32;    // 0x3fb8aa3b = 1.0f / (float)logf(2.0f)
+pub const MNN_MAGIC_F: f32 = 12582912.0_f32;    // 0x4b400000 = 1.5 * 2^23
+pub const MNN_MAGIC_I: i32 = 0x4b40_0000_i32;
+pub const MNN_QUARTER: f32 = 0.25_f32;          // 0x3e800000
+pub const MNN_ONE: f32 = 1.0_f32;               // 0x3f800000
+pub const MNN_P4: f32 = 0.5_f32;                // 0x3f000000 = 1/2
+pub const MNN_P5: f32 = 0.16666667_f32;         // 0x3e2aaaab = 1/6
+pub const MNN_P6: f32 = 0.041666668_f32;        // 0x3d2aaaab = 1/24
+pub const MNN_P7: f32 = 0.008333334_f32;        // 0x3c088889 = 1/120
+pub const MNN_X_LO: f32 = -87.0_f32;            // 0xc2ae0000
+pub const MNN_X_HI: f32 = 87.0_f32;             // 0x42ae0000
+
+/// Construct `2^q` in IEEE-754 binary32 via `(q + 127) << 23`.
+#[inline(always)]
+pub fn mnn_pow2i_f32(q: i32) -> f32
+    ensures { result ≡ specs.pow2i_spec q }
+{
+    let bits = q.wrapping_add(127).wrapping_shl(23).cast_unsigned();
+    f32::from_bits(bits)
+}
+
+/// Scalar degree-5 Horner polynomial squared twice: `((P5(t))^2)^2`.
+#[inline(always)]
+pub fn mnn_exp_poly5_f32(t: f32) -> f32
+    ensures { canonicalize result ≡ specs.mnn_exp_poly5 t }
+{
+    let c0 = mul32(MNN_P7, t);
+    let c1 = add32(c0, MNN_P6);
+    let c2 = mul32(c1, t);
+    let c3 = add32(c2, MNN_P5);
+    let c4 = mul32(c3, t);
+    let c5 = add32(c4, MNN_P4);
+    let c6 = mul32(c5, t);
+    let c7 = add32(c6, MNN_ONE);
+    let c8 = mul32(c7, t);
+    let c9 = add32(c8, MNN_ONE);
+    let s1 = mul32(c9, c9);
+    mul32(s1, s1)
+}
+
+/// Scalar elementwise `MNNExp` matching `_AVX_MNNExpC8` / `_SSE_MNNExpC8` (0 ULP).
+#[inline(always)]
+pub fn mnn_exp_elem_f32(s: f32, a: f32, b: f32, c: f32) -> f32
+    ensures { canonicalize result ≡ specs.mnn_exp_elem_spec s a b c }
+{
+    let x0 = add32(mul32(s, a), c);
+    let xc = x0.max(MNN_X_LO).min(MNN_X_HI);
+    let qm = add32(mul32(xc, MNN_INV_LN2), MNN_MAGIC_F);
+    let qf = sub32(qm, MNN_MAGIC_F);
+    let q = qm.to_bits().cast_signed().wrapping_sub(MNN_MAGIC_I);
+    let exp_basic = mnn_pow2i_f32(q);
+    let x_rem = sub32(xc, mul32(qf, MNN_LN2));
+    let t = mul32(x_rem, MNN_QUARTER);
+    let exp_rem = mnn_exp_poly5_f32(t);
+    add32(mul32(exp_basic, exp_rem), b)
+}
+
+/// Scalar batch `MNNExp`: writes `out[k] = mnn_exp_elem_spec(inp[k], a, b, c)` and returns running sum.
+pub fn mnn_exp_batch_base(inp: &[f32], out: &mut [f32], a: f32, b: f32, c: f32, sum_in: f32) -> f32
+    requires { length inp.now ≡ length out.old }
+    ensures len { length out.new ≡ length out.old }
+    ensures lanes {
+        (k : ℕ) → k < length inp.now →
+            specs.clane_f32 out.new k ≡ specs.mnn_exp_elem_spec (specs.lane_f32 inp.now k) a b c
+    }
+{
+    let n = inp.len();
+    let mut sum = sum_in;
+    let mut i: usize = 0;
+    while i < n {
+        let y = mnn_exp_elem_f32(inp[i], a, b, c);
+        out[i] = y;
+        sum = add32(sum, y);
+        i += 1;
+    }
+    sum
+}
+
+#[test]
+fn test_mnn_exp_base_basic()
+    panics_only_if { ⊤ }
+{
+    let inp: [f32; 9] = [-87.0_f32; 9];
+    let mut out: [f32; 9] = [0.0_f32; 9];
+    let _s = mnn_exp_batch_base(&inp, &mut out, 1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    assert!(out[0].to_bits() == out[8].to_bits());
+}

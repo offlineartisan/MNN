@@ -1,0 +1,37 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! C ABI bridge exporting proved `mnn_base` and `mnn_opt` kernels.
+
+use mnn_base::mnn_exp_batch_base;
+use mnn_opt::mnn_exp_batch_opt;
+
+#[unsafe(export_name = "mnn_exp_base_ffi")]
+pub extern "C" fn mnn_exp_base_ffi(
+    inp: &[f32],
+    out: &mut [f32],
+    a: f32,
+    b: f32,
+    c: f32,
+    sum_in: f32,
+) -> f32
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    mnn_exp_batch_base(inp, out, a, b, c, sum_in)
+}
+
+#[unsafe(export_name = "mnn_exp_opt_ffi")]
+pub extern "C" fn mnn_exp_opt_ffi(
+    inp: &[f32],
+    out: &mut [f32],
+    a: f32,
+    b: f32,
+    c: f32,
+    sum_in: f32,
+) -> f32
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    mnn_exp_batch_opt(inp, out, a, b, c, sum_in)
+}

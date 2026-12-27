@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mnn_base.crate.given use mnn_exp_batch_base-given
+from Rattle.mnn_base.specs use clane_f32, lane_f32, mnn_exp_elem_spec
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub mnn_exp_batch_base {𝓁} : mnn_exp_batch_base-given {𝓁, _}
+mnn_exp_batch_base = record {
+  loop-i = λ now.
+    (now.i ≤ length now.inp.now)
+    × (length now.out.old ≡ length now.inp.now)
+    × ((k : ℕ) → k < now.i →
+        clane_f32 now.out.old k ≡ mnn_exp_elem_spec (lane_f32 now.inp.now k) now.a now.b now.c);
+  loop-i-measure = λ now. length now.inp - now.i;
+}

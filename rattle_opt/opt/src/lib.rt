@@ -1,0 +1,157 @@
+#![targets("x86_64-linux")]
+#![total]
+
+//! 8-lane AVX2 `f32x8` implementation of MNN's `MNNExp` fast exponential kernel + scalar tail.
+//!
+//! Contracts (0 axioms, `#![total]`, `proved = True`):
+//! - Regime B: every SIMD lane AND every scalar tail lane satisfies the exact same IEEE-754
+//!   binary32 specification `specs.mnn_exp_elem_spec` (0 ULP scalar ≡ SIMD ≡ tail parity).
+//! - Reuses `@rattle_dsp_proofs//dsp_core` (`add32`, `load_f32x8`, `store_f32x8`) and
+//!   `mnn_base` (`mnn_exp_elem_f32`, constants).
+
+use core::simd::StdFloat;
+use core::simd::prelude::*;
+
+use dsp_core::{add32, load_f32x8, store_f32x8};
+use mnn_base::{
+    MNN_INV_LN2, MNN_LN2, MNN_MAGIC_F, MNN_MAGIC_I, MNN_ONE, MNN_P4, MNN_P5, MNN_P6, MNN_P7,
+    MNN_QUARTER, MNN_X_HI, MNN_X_LO, mnn_exp_elem_f32,
+};
+
+/// Zero-cost register bit-cast `f32x8 -> i32x8` with lane-wise exact contract.
+#[inline(always)]
+fn bits_f32x8_to_i32x8(v: f32x8) -> i32x8
+    ensures {
+        (l : ℕ) → l < 8 → specs.lane_z result l ≡ specs.f32_to_i32_bits (specs.lane_f32 v l)
+    }
+{
+    let a = v.to_array();
+    i32x8::from_array([
+        a[0].to_bits().cast_signed(),
+        a[1].to_bits().cast_signed(),
+        a[2].to_bits().cast_signed(),
+        a[3].to_bits().cast_signed(),
+        a[4].to_bits().cast_signed(),
+        a[5].to_bits().cast_signed(),
+        a[6].to_bits().cast_signed(),
+        a[7].to_bits().cast_signed(),
+    ])
+}
+
+/// Construct 8 lanes of `2^q` in IEEE-754 binary32 via `(q + 127) << 23`.
+#[inline(always)]
+fn mnn_pow2i_f32x8(q: i32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 → specs.lane_f32 result l ≡ specs.pow2i_spec (specs.lane_z q l)
+    }
+{
+    let biased = q + i32x8::splat(127);
+    let shifted = biased << i32x8::splat(23);
+    let bits = shifted.cast_unsigned().to_array();
+    f32x8::from_array([
+        f32::from_bits(bits[0]),
+        f32::from_bits(bits[1]),
+        f32::from_bits(bits[2]),
+        f32::from_bits(bits[3]),
+        f32::from_bits(bits[4]),
+        f32::from_bits(bits[5]),
+        f32::from_bits(bits[6]),
+        f32::from_bits(bits[7]),
+    ])
+}
+
+/// 8-lane AVX2 `MNNExp` core (`countC8` kernel), bit-exact with `mnn_exp_elem_f32`.
+#[inline(never)]
+pub fn mnn_exp_c8_f32x8(s: f32x8, a: f32x8, b: f32x8, c: f32x8) -> f32x8
+    ensures {
+        (l : ℕ) → l < 8 →
+            specs.clane_f32 result l
+            ≡ specs.mnn_exp_elem_spec
+                (specs.lane_f32 s l) (specs.lane_f32 a l) (specs.lane_f32 b l) (specs.lane_f32 c l)
+    }
+{
+    let lo_v = f32x8::splat(MNN_X_LO);
+    let hi_v = f32x8::splat(MNN_X_HI);
+    let x0 = s * a + c;
+    let xc = x0.simd_max(lo_v).simd_min(hi_v);
+    let magic_v = f32x8::splat(MNN_MAGIC_F);
+    let qm = xc * f32x8::splat(MNN_INV_LN2) + magic_v;
+    let qf = qm - magic_v;
+    let q = bits_f32x8_to_i32x8(qm) - i32x8::splat(MNN_MAGIC_I);
+    let exp_basic = mnn_pow2i_f32x8(q);
+    let x_rem = xc - qf * f32x8::splat(MNN_LN2);
+    let t = x_rem * f32x8::splat(MNN_QUARTER);
+    let one_v = f32x8::splat(MNN_ONE);
+    let c0 = f32x8::splat(MNN_P7) * t;
+    let c1 = c0 + f32x8::splat(MNN_P6);
+    let c2 = c1 * t;
+    let c3 = c2 + f32x8::splat(MNN_P5);
+    let c4 = c3 * t;
+    let c5 = c4 + f32x8::splat(MNN_P4);
+    let c6 = c5 * t;
+    let c7 = c6 + one_v;
+    let c8 = c7 * t;
+    let c9 = c8 + one_v;
+    let s1 = c9 * c9;
+    let exp_rem = s1 * s1;
+    exp_basic * exp_rem + b
+}
+
+/// 8-lane AVX2 batch `MNNExp` with exact scalar tail (`0 ULP` parity across all lanes and tail).
+pub fn mnn_exp_batch_opt(inp: &[f32], out: &mut [f32], a: f32, b: f32, c: f32, sum_in: f32) -> f32
+    requires { length inp.now ≡ length out.old }
+    ensures len { length out.new ≡ length out.old }
+    ensures lanes {
+        (k : ℕ) → k < length inp.now →
+            specs.clane_f32 out.new k ≡ specs.mnn_exp_elem_spec (specs.lane_f32 inp.now k) a b c
+    }
+{
+    let n = inp.len();
+    let a_v = f32x8::splat(a);
+    let b_v = f32x8::splat(b);
+    let c_v = f32x8::splat(c);
+    let mut sum_v = f32x8::splat(0.0_f32);
+    let mut i: usize = 0;
+    while i + 8 <= n {
+        let s = load_f32x8(inp, i);
+        let res = mnn_exp_c8_f32x8(s, a_v, b_v, c_v);
+        store_f32x8(out, i, res);
+        sum_v = sum_v + res;
+        i += 8;
+    }
+    let arr = sum_v.to_array();
+    let mut sum = sum_in;
+    let mut j: usize = 0;
+    while j < 8 {
+        sum = add32(sum, arr[j]);
+        j += 1;
+    }
+    while i < n {
+        let y = mnn_exp_elem_f32(inp[i], a, b, c);
+        out[i] = y;
+        sum = add32(sum, y);
+        i += 1;
+    }
+    sum
+}
+
+#[test]
+fn test_mnn_exp_opt_tail_parity()
+    panics_only_if { ⊤ }
+{
+    let inp: [f32; 9] = [-87.0_f32, -0.69_f32, -0.5_f32, 0.5_f32, 0.69_f32, 1.0_f32, 87.0_f32, -87.0_f32, -87.0_f32];
+    let mut ob: [f32; 9] = [0.0_f32; 9];
+    let mut oo: [f32; 9] = [0.0_f32; 9];
+    let _sb = mnn_base::mnn_exp_batch_base(&inp, &mut ob, 1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let _so = mnn_exp_batch_opt(&inp, &mut oo, 1.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    assert!(ob[0].to_bits() == oo[0].to_bits());
+    assert!(ob[1].to_bits() == oo[1].to_bits());
+    assert!(ob[2].to_bits() == oo[2].to_bits());
+    assert!(ob[3].to_bits() == oo[3].to_bits());
+    assert!(ob[4].to_bits() == oo[4].to_bits());
+    assert!(ob[5].to_bits() == oo[5].to_bits());
+    assert!(ob[6].to_bits() == oo[6].to_bits());
+    assert!(ob[7].to_bits() == oo[7].to_bits());
+    assert!(ob[8].to_bits() == oo[8].to_bits());
+    assert!(oo[0].to_bits() == oo[8].to_bits());
+}

@@ -1,0 +1,6 @@
+-- Re-export specifications from `mnn_base` (zero duplication).
+pub from Rattle.mnn_base.specs use
+    IsReduceSafe, clane_f32, f32_to_i32_bits, inv_ln2_32, lane_f32, lane_z, magic_f32, magic_i32,
+    mnn_clamp32, mnn_exp_elem_spec, mnn_exp_poly5, mnn_ln2_32, mnn_p4_32, mnn_p5_32, mnn_p6_32,
+    mnn_p7_32, mnn_quarter_32, mnn_reduce_q, mnn_reduce_qf, mnn_reduce_qm, mnn_x_hi_32,
+    mnn_x_lo_32, one32, pow2i_spec, zero32

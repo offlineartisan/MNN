@@ -1,0 +1,87 @@
+-- Regime B binary32 specification for MNN's `MNNExp` fast exponential kernel.
+-- Reuses `@rattle_dsp_proofs//dsp_core` (`clane_f32`, `lane_f32`, `lane_z`, `zero32`) and
+-- `@rattle_dsp_proofs//math_f32/exp_tanh` (`f32_to_i32_bits`, `inv_ln2_32`, `magic_f32`,
+-- `magic_i32`, `one32`, `pow2i_spec`, `IsReduceSafe`) with zero duplication.
+
+from Rattle.core.specs.Numbers.F64.Plain use greatest, least
+from Rattle.dsp_core.specs.Lanes use clane_f32, lane_f32, lane_z, zero32
+from Rattle.kokkos_simd_exp_tanh.specs use
+    IsReduceSafe, f32_to_i32_bits, inv_ln2_32, magic_f32, magic_i32, one32, pow2i_spec
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, binary32
+from Rattle.core.specs.Numbers.Int use wrapped
+from RattleIntegers.Integer use ℤ, ◌-ℤ◌
+
+pub from Rattle.dsp_core.specs.Lanes use clane_f32, lane_f32, lane_z, zero32
+pub from Rattle.kokkos_simd_exp_tanh.specs use
+    IsReduceSafe, f32_to_i32_bits, inv_ln2_32, magic_f32, magic_i32, one32, pow2i_spec
+
+-- Exact IEEE-754 binary32 constants matching MNN's `parameters[]` in `CommonOptFunction.cpp`.
+abbrev pub mnn_ln2_32 : Float
+mnn_ln2_32 = of_bits binary32 0x3f317218
+
+abbrev pub mnn_quarter_32 : Float
+mnn_quarter_32 = of_bits binary32 0x3e800000
+
+abbrev pub mnn_p4_32 : Float
+mnn_p4_32 = of_bits binary32 0x3f000000
+
+abbrev pub mnn_p5_32 : Float
+mnn_p5_32 = of_bits binary32 0x3e2aaaab
+
+abbrev pub mnn_p6_32 : Float
+mnn_p6_32 = of_bits binary32 0x3d2aaaab
+
+abbrev pub mnn_p7_32 : Float
+mnn_p7_32 = of_bits binary32 0x3c088889
+
+abbrev pub mnn_x_lo_32 : Float
+mnn_x_lo_32 = of_bits binary32 0xc2ae0000
+
+abbrev pub mnn_x_hi_32 : Float
+mnn_x_hi_32 = of_bits binary32 0x42ae0000
+
+-- Clamp to `[-87.0, 87.0]` matching `_mm256_max_ps(x, -87)` followed by `_mm256_min_ps(x, 87)`.
+abbrev pub mnn_clamp32 : Float → Float
+mnn_clamp32 x = least (greatest x mnn_x_lo_32) mnn_x_hi_32
+
+-- Magic-number round-to-nearest-even exponent reduction (exact for `|x * inv_ln2| <= 126 < 2^22`).
+abbrev pub mnn_reduce_qm : Float → Float
+mnn_reduce_qm xc = add binary32 (mul binary32 xc inv_ln2_32) magic_f32
+
+abbrev pub mnn_reduce_qf : Float → Float
+mnn_reduce_qf xc = sub binary32 (mnn_reduce_qm xc) magic_f32
+
+abbrev pub mnn_reduce_q : Float → ℤ
+mnn_reduce_q xc = wrapped 32 (f32_to_i32_bits (mnn_reduce_qm xc) -ℤ magic_i32)
+
+-- Degree-5 Horner polynomial for exp(t), squared twice to approximate exp(4*t).
+abbrev pub mnn_exp_poly5 : Float → Float
+mnn_exp_poly5 t =
+    let c0 = mul binary32 mnn_p7_32 t in
+    let c1 = add binary32 c0 mnn_p6_32 in
+    let c2 = mul binary32 c1 t in
+    let c3 = add binary32 c2 mnn_p5_32 in
+    let c4 = mul binary32 c3 t in
+    let c5 = add binary32 c4 mnn_p4_32 in
+    let c6 = mul binary32 c5 t in
+    let c7 = add binary32 c6 one32 in
+    let c8 = mul binary32 c7 t in
+    let c9 = add binary32 c8 one32 in
+    let s1 = mul binary32 c9 c9 in
+    mul binary32 s1 s1
+
+-- Full elementwise specification for MNN's `MNNExp` with round-to-nearest-even reduction.
+-- Matches `_AVX_MNNExpC8` / `_SSE_MNNExpC8` and the fixed scalar tail bit-for-bit (0 ULP).
+abbrev pub mnn_exp_elem_spec : Float → Float → Float → Float → Float
+mnn_exp_elem_spec s a b c =
+    let x0 = add binary32 (mul binary32 s a) c in
+    let xc = mnn_clamp32 x0 in
+    let qf = mnn_reduce_qf xc in
+    let q = mnn_reduce_q xc in
+    let exp_basic = pow2i_spec q in
+    let x_rem = sub binary32 xc (mul binary32 qf mnn_ln2_32) in
+    let t = mul binary32 x_rem mnn_quarter_32 in
+    let exp_rem = mnn_exp_poly5 t in
+    add binary32 (mul binary32 exp_basic exp_rem) b

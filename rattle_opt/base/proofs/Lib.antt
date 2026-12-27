@@ -1,0 +1,95 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements
+from Rattle.core.specs.Numbers.F64.Plain use greatest, least
+from Rattle.core.specs.Numbers.Int use unsigned, wrapped
+from Rattle.dsp_core.specs.Lanes use clane_f32, lane_f32
+from Rattle.dsp_core.specs.Lemmas.Canon use
+    add-canon-l, add-canon-r, canon, canon-idem, mul-canon-l, mul-canon-r, sub-canon-l, sub-canon-r
+from Rattle.mnn_base.crate.needs use
+    mnn_exp_batch_base-loop-i-preserved-goal, mnn_exp_elem_f32-returns-goal, mnn_pow2i_f32-returns-goal
+from Rattle.mnn_base.specs use
+    f32_to_i32_bits, inv_ln2_32, magic_f32, magic_i32, mnn_clamp32, mnn_exp_elem_spec,
+    mnn_exp_poly5, mnn_ln2_32, mnn_quarter_32, mnn_reduce_q, mnn_reduce_qf, mnn_reduce_qm,
+    mnn_x_hi_32, mnn_x_lo_32, pow2i_spec
+from RattleIeee.Arithmetic use add, mul, sub
+from RattleIeee.Bits use of_bits, to_bits
+from RattleIeee.Float use Float, binary32, canonical_nan, canonicalize, fin, inf, is_nan, nan
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌
+from RattleIntegers.Proofs.Integer use integers
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Syntax use IntTy
+from RattleSep.Proofs.Ieee.Nan use is_nan-add, is_nan-mul
+from native.List use elements, get_elem?, get_or, length, length-set, lengths, set
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub ruleset default_tactic = (with_elements, auto, canon, elements, lengths)
+
+wrap_i32_eq_wrapped : (z : ℤ) → wrap IntTy.i32 z ≡ wrapped 32 z
+wrap_i32_eq_wrapped z = grind only (integers)
+
+canon_eq_of_not_nan : (r v : Float) → canonicalize r ≡ v → is_nan v ≡ false → r ≡ v
+canon_eq_of_not_nan (nan _ _ _) v eq nn = absurd (cc only (rw (← eq) at nn))
+canon_eq_of_not_nan (inf _) _ eq _ = eq
+canon_eq_of_not_nan (fin _ _ _) _ eq _ = eq
+
+mnn_clamp_qm_not_nan : (x : Float) → is_nan (mnn_reduce_qm (mnn_clamp32 x)) ≡ false
+mnn_clamp_qm_not_nan (nan _ _ _) = refl
+mnn_clamp_qm_not_nan (inf false) = refl
+mnn_clamp_qm_not_nan (inf true) = refl
+mnn_clamp_qm_not_nan (fin s m e) =
+    let xc = mnn_clamp32 (fin s m e) in
+    let h1 = is_nan-mul binary32 xc inv_ln2_32 in
+    let h2 = is_nan-add binary32 (mul binary32 xc inv_ln2_32) magic_f32 in
+    grind (h1, h2)
+
+pub mnn_pow2i_f32-returns {𝓁} : mnn_pow2i_f32-returns-goal {𝓁}
+mnn_pow2i_f32-returns known =
+    grind only (wrap_i32_eq_wrapped, integers, known.wrapping_add, known.wrapping_shl,
+                known.cast_unsigned-bits, known.from_bits)
+
+pub mnn_exp_elem_f32-returns {𝓁} : mnn_exp_elem_f32-returns-goal {𝓁}
+mnn_exp_elem_f32-returns known =
+    grind only (canon, canon_eq_of_not_nan, mnn_clamp_qm_not_nan, wrap_i32_eq_wrapped, integers,
+                known.mul32, known.add32-x0, known.max, known.min-xc,
+                known.mul32-2, known.add32-qm, known.sub32-qf,
+                known.to_bits, known.cast_signed, known.wrapping_sub-q,
+                known.mnn_pow2i_f32-exp_basic, known.mul32-3, known.sub32-x_rem,
+                known.mul32-t, known.mnn_exp_poly5_f32-exp_rem, known.mul32-4, known.add32)
+
+get_or_of_some : {A : Type 0} (xs : List A) (i : ℕ) (v d : A) → get_elem? xs i ≡ some v → get_or xs i d ≡ v
+get_or_of_some [] _ _ _ eq = absurd (cc only eq)
+get_or_of_some (_ ∷ _) zero _ _ eq = cc only eq
+get_or_of_some (_ ∷ xs) (suc i) v d eq = get_or_of_some xs i v d eq
+
+pub mnn_exp_batch_base-loop-i-preserved {𝓁} : mnn_exp_batch_base-loop-i-preserved-goal {𝓁}
+mnn_exp_batch_base-loop-i-preserved known =
+    let hlen : length (set known.loop-i.out known.loop-i.i known.mnn_exp_elem_f32-y.result) ≡ length known.args.inp.now =
+      length-set known.loop-i.out known.loop-i.i known.mnn_exp_elem_f32-y.result ∙ known.loop-i.invariant.1 in
+    let hbound : known.i.result ≤ length known.args.inp.now =
+      omega only (known.loop-i-test, known.i.is, known.len-n.ensures) in
+    let hlanes : (k : ℕ) → k < known.i.result →
+        clane_f32 (set known.loop-i.out known.loop-i.i known.mnn_exp_elem_f32-y.result) k
+        ≡ mnn_exp_elem_spec (lane_f32 known.args.inp.now k) known.args.a known.args.b known.args.c =
+      λ k hk.
+        let c : (k < known.loop-i.i) ⊎ (k ≡ known.loop-i.i) = omega only (hk, known.i.is) in
+        elim c [
+          | inl lt ↦
+              let hset : lane_f32 (set known.loop-i.out known.loop-i.i known.mnn_exp_elem_f32-y.result) k ≡ lane_f32 known.loop-i.out k =
+                grind (elements, lt, known.loop-i.invariant) in
+              let hprev = known.loop-i.invariant.2 k lt in
+              ap canonicalize hset ∙ hprev
+          | inr eq ↦
+              let hset : lane_f32 (set known.loop-i.out known.loop-i.i known.mnn_exp_elem_f32-y.result) k ≡ known.mnn_exp_elem_f32-y.result =
+                grind (elements, eq, known.loop-i.invariant, known.len-n.ensures, known.loop-i-test) in
+              let hinp : lane_f32 known.args.inp.now k ≡ known.element-inp.value =
+                ap (lane_f32 known.args.inp.now) eq ∙ get_or_of_some known.args.inp.now known.loop-i.i known.element-inp.value canonical_nan known.element-inp.is in
+              ap canonicalize hset ∙ known.mnn_exp_elem_f32-y.ensures.value ∙ ap (λ v. mnn_exp_elem_spec v known.args.a known.args.b known.args.c) (sym hinp)
+        ] in
+    (hbound, hlen, hlanes)
